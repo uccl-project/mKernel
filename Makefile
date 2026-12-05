@@ -109,6 +109,7 @@ DEFS_gemm_ar        :=
 TK_MOE_NUM_NODES ?= 2
 DEFS_dispatch_gemm  := -DTK_MOE_H=7168 -DTK_MOE_I=2048 -DTK_MOE_TOP_K=8 -DTK_MOE_NUM_EXPERTS=256 -DTK_MOE_NUM_NODES=$(TK_MOE_NUM_NODES)
 DEFS_dispatch_gemm_blackwell := -DTK_MOE_H=7168 -DTK_MOE_I=2048 -DTK_MOE_TOP_K=8 -DTK_MOE_NUM_EXPERTS=256
+DEFS_dispatch_gemm_blackwell_nvfp4 := -DTK_MOE_H=7168 -DTK_MOE_I=2048 -DTK_MOE_TOP_K=8 -DTK_MOE_NUM_EXPERTS=256
 DEFS_dispatch_gemm_warp_specialization := -DTK_MOE_H=7168 -DTK_MOE_I=2048 -DTK_MOE_TOP_K=8 -DTK_MOE_NUM_EXPERTS=256
 DEFS_ring_attention :=
 DEFS_gemm_rs        :=
@@ -218,3 +219,55 @@ $(BUILD)/libgemm_rs_blackwell.so: $(SRC)/gemm_rs_blackwell.cu $(GEMM_RS_BLACKWEL
 
 run-gemm-rs-blackwell: gemm-rs-blackwell
 	$(PYTHON) -m torch.distributed.run --standalone --nproc-per-node=$(INTRA_NUM_DEVICES) bench/gemm_rs_bench.py --arch blackwell --warmup 20 --iters 50
+
+# === NVFP4 (Blackwell only: make GPU=blackwell nvfp4-all) ===
+# e2m1 values + e4m3 scale per 16 values + fp32 global scale, tcgen05
+# kind::mxf4nvf4 block-scaled MMA. See README_NVFP4.md.
+NVFP4_COMMON_HEADERS := include/common/nvfp4.cuh include/operators/nvfp4/nvfp4_quantize.cuh \
+	include/common/tk_common_base_types.cuh include/common/tk_types_shared_st.cuh \
+	include/common/tk_types_tensor.cuh include/dist/tma_encode.cuh
+NVFP4_KERNELS := nvfp4_quantize gemm_rs_blackwell_nvfp4 ag_gemm_nvfp4 \
+	gemm_ar_blackwell_nvfp4 dispatch_gemm_blackwell_nvfp4
+
+$(BUILD)/libnvfp4_quantize.so: $(NVFP4_COMMON_HEADERS)
+$(BUILD)/libgemm_rs_blackwell_nvfp4.so: $(NVFP4_COMMON_HEADERS) \
+	include/operators/gemm_rs/gemm_rs_blackwell_nvfp4.cuh \
+	include/operators/gemm_rs/gemm_rs_blackwell_nvfp4_session.cuh
+$(BUILD)/libag_gemm_nvfp4.so: $(NVFP4_COMMON_HEADERS) \
+	include/operators/ag_gemm/ag_gemm_nvfp4.cuh \
+	include/operators/ag_gemm/ag_gemm_nvfp4_session.cuh
+$(BUILD)/libgemm_ar_blackwell_nvfp4.so: $(NVFP4_COMMON_HEADERS) \
+	include/operators/gemm_ar/gemm_ar_blackwell_nvfp4.cuh \
+	include/operators/gemm_ar/gemm_ar_blackwell_nvfp4_session.cuh
+$(BUILD)/libdispatch_gemm_blackwell_nvfp4.so: $(NVFP4_COMMON_HEADERS) \
+	include/operators/dispatch_gemm_blackwell/dispatch_gemm_blackwell_nvfp4.cuh \
+	include/operators/dispatch_gemm_blackwell/dispatch_gemm_blackwell_nvfp4_session.cuh
+
+nvfp4-quantize: $(BUILD)/libnvfp4_quantize.so
+gemm-rs-blackwell-nvfp4: $(BUILD)/libgemm_rs_blackwell_nvfp4.so $(BUILD)/libnvfp4_quantize.so
+ag-gemm-nvfp4: $(BUILD)/libag_gemm_nvfp4.so $(BUILD)/libnvfp4_quantize.so
+gemm-ar-blackwell-nvfp4: $(BUILD)/libgemm_ar_blackwell_nvfp4.so $(BUILD)/libnvfp4_quantize.so
+dispatch-gemm-blackwell-nvfp4: $(BUILD)/libdispatch_gemm_blackwell_nvfp4.so
+nvfp4-all: $(addprefix $(BUILD)/lib,$(addsuffix .so,$(NVFP4_KERNELS)))
+
+# Single-GPU checks of the quantizer (no NVLink needed).
+check-nvfp4-quantize: nvfp4-quantize
+	$(PYTHON) tests/nvfp4/test_nvfp4_quantize.py
+
+NVFP4_TORCHRUN := $(PYTHON) -m torch.distributed.run --standalone --nproc-per-node=$(INTRA_NUM_DEVICES)
+NVFP4_ARGS ?=
+NVFP4_MOE_ARGS ?=
+check-nvfp4: nvfp4-all
+	$(PYTHON) tests/nvfp4/test_nvfp4_quantize.py
+	$(NVFP4_TORCHRUN) tests/nvfp4/test_nvfp4_collectives.py --op all $(NVFP4_ARGS)
+	$(NVFP4_TORCHRUN) tests/nvfp4/test_nvfp4_moe_dispatch.py $(NVFP4_MOE_ARGS)
+
+# The bench times the BF16 kernels next to the NVFP4 ones, so it builds both.
+NVFP4_BF16_BASELINES := gemm_rs_blackwell gemm_ar_blackwell ag_gemm_warp_specialized \
+	dispatch_gemm_blackwell
+NVFP4_BENCH_ARGS ?=
+bench-nvfp4: nvfp4-all $(addprefix $(BUILD)/lib,$(addsuffix .so,$(NVFP4_BF16_BASELINES)))
+	$(NVFP4_TORCHRUN) bench/nvfp4_bench.py --op all $(NVFP4_BENCH_ARGS)
+
+.PHONY: nvfp4-quantize gemm-rs-blackwell-nvfp4 ag-gemm-nvfp4 gemm-ar-blackwell-nvfp4 \
+	dispatch-gemm-blackwell-nvfp4 nvfp4-all check-nvfp4-quantize check-nvfp4 bench-nvfp4

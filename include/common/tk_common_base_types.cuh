@@ -316,6 +316,19 @@ template<> struct packing<fp8e5m2_4> {
     using unpacked_type = fp8e5m2;
     using packed_type = fp8e5m2_4;
 };
+// NVFP4 / MX scale types. An fp4e2m1_2 byte holds two e2m1 values; tiles and
+// TMA treat it as an opaque 1-byte element (K-major, 2 values per byte), so it
+// is its own unpacked type, exactly like fp8.
+template<> struct packing<fp4e2m1_2> {
+    static __device__ inline constexpr int num() { return 1; }
+    using unpacked_type = fp4e2m1_2;
+    using packed_type = fp4e2m1_4;
+};
+template<> struct packing<fp8e8m0> {
+    static __device__ inline constexpr int num() { return 1; }
+    using unpacked_type = fp8e8m0;
+    using packed_type = fp8e8m0_4;
+};
 
 /**
  * @brief Provides templated functionality to convert between different types.

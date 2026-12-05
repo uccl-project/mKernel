@@ -54,6 +54,8 @@ struct tt {
 };
 
 template<int Width> using full_tt_fl = tt<float, MAX_TENSOR_ROWS, Width>;
+template<int Width> using full_tt_fp8e4m3 = tt<fp8e4m3, MAX_TENSOR_ROWS, Width>;  // block-scale factors (NVFP4)
+template<int Width> using full_tt_fp8e8m0 = tt<fp8e8m0, MAX_TENSOR_ROWS, Width>;  // block-scale factors (MXFP*)
 
 template<int _nblocks_per_sm = 1, int _ncta = 1>
 struct tensor_allocator {
