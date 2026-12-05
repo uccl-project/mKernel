@@ -311,5 +311,9 @@ template<int _height, int _width, bool _swizzle=true, int _swizzle_bytes=0>
 using st_fp8e4m3 = st<fp8e4m3, _height, _width, _swizzle, _swizzle_bytes>;
 template<int _height, int _width, bool _swizzle=true, int _swizzle_bytes=0> 
 using st_fp8e5m2 = st<fp8e5m2, _height, _width, _swizzle, _swizzle_bytes>;
+template<int _height, int _width, bool _swizzle=true, int _swizzle_bytes=0> 
+using st_fp4e2m1_2 = st<fp4e2m1_2, _height, _width, _swizzle, _swizzle_bytes>;  // width counted in bytes (2 values/byte)
+template<int _height, int _width, bool _swizzle=true, int _swizzle_bytes=0> 
+using st_fp8e8m0 = st<fp8e8m0, _height, _width, _swizzle, _swizzle_bytes>;
 
 } // namespace kittens

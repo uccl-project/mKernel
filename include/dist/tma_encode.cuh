@@ -35,6 +35,9 @@ constexpr CUtensorMapDataType pick_format() {
     else if constexpr (std::is_same_v<DT, float>)           return CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
     else if constexpr (std::is_same_v<DT, kittens::fp8e4m3>) return CU_TENSOR_MAP_DATA_TYPE_UINT8;
     else if constexpr (std::is_same_v<DT, kittens::fp8e5m2>) return CU_TENSOR_MAP_DATA_TYPE_UINT8;
+    else if constexpr (std::is_same_v<DT, kittens::fp8e8m0>) return CU_TENSOR_MAP_DATA_TYPE_UINT8;
+    // Packed FP4 (2 values/byte) moved as raw bytes; the MMA instruction descriptor carries the e2m1 type.
+    else if constexpr (std::is_same_v<DT, kittens::fp4e2m1_2>) return CU_TENSOR_MAP_DATA_TYPE_UINT8;
     else                                                     return CUtensorMapDataType(-1);
 }
 
