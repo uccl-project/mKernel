@@ -243,11 +243,15 @@ struct Ctx {
         peers_open = false;
     }
 
-    /** Phase 1 of an iteration: quiesce GPU + proxy. Then barrier all ranks. */
+    /**
+     * Phase 1 of an iteration. RDMA rail: quiesce GPU + proxy, then barrier all ranks. One node or
+     * direct rail: nothing to do and no barrier needed, because every kernel first waits until all
+     * GPUs it writes to have entered the same epoch (mk120::intra_start_barrier). All ranks must
+     * make the same sequence of launches, and all launches of a context must go to one stream.
+     */
     void prepare() {
         SM120_CHECK(cudaSetDevice(device));
         if (session) internode::prepare_epoch(session);
-        else SM120_CHECK(cudaDeviceSynchronize());
     }
     /** Phase 2: bump epoch (proxy writes it into the peer's arrival flags). */
     void commit() {
@@ -320,7 +324,10 @@ struct Ctx {
         SM120_CHECK(cudaGetLastError());
     }
 
-    /** GEMM+AR result C[M,N] (lives in the arena, valid after launch completes). */
+    /**
+     * GEMM+AR result C[M,N]. It lives in the arena and is valid from the end of a launch until the
+     * next launch overwrites it, so queue its readers on the launch stream before launching again.
+     */
     int64_t c_ptr() const {
         if (op != Op::GEMM_AR) throw std::runtime_error("c_ptr() is for gemm_ar only");
         return reinterpret_cast<int64_t>(arena + c_off);

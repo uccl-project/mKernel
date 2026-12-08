@@ -129,10 +129,10 @@ struct Fabric {
         rail = nullptr;
         peers_open = false;
     }
+    /** See Ctx::prepare(). */
     void prepare() {
         SM120_CHECK(cudaSetDevice(device));
         if (session) internode::prepare_epoch(session);
-        else SM120_CHECK(cudaDeviceSynchronize());
     }
     void commit() {
         SM120_CHECK(cudaSetDevice(device));
@@ -230,7 +230,8 @@ struct MoeCtx {
         // flags, arrivals and the zero row start out zero; everything below is written first
         const size_t zero_to = off;
         ubuf_off = off;   off = align_up(off + (size_t)cap_chunks * MOE_CH * rowb, 4096);
-        tok_off = off;    off = align_up(off + (two ? (size_t)T_loc * rowb : 0), 4096);
+        // RDMA only: tokens are staged here for the NIC (a direct rail writes from the input)
+        tok_off = off;    off = align_up(off + (two && !rail_direct ? (size_t)T_loc * rowb : 0), 4096);
         mir_off = off;    off = align_up(off + (two ? (size_t)T_loc * rowb : 0), 4096);
         act_off = off;    off = align_up(off + (ffn ? (size_t)cap_rows * I * 2 : 0), 4096);
         ybuf_off = off;   off = align_up(off + (ffn ? (size_t)cap_rows * rowb : 0), 4096);
@@ -243,8 +244,9 @@ struct MoeCtx {
     /**
      * Routing tables: device pointers (tensor.data_ptr(), kept alive by the caller) by name, plus
      * the task counts. Names (see MoeParams): sched [ntasks, 4] int32, rb_expert, rb_dep [., 2],
-     * row_src, ptask [., 4], psrc, and for ffn_combine row_w (f32), u_rows [., topk], u_dest [., 2],
-     * uw_ptr, red_dep_ptr, red_dep, wave_tb, tok_slots [T_loc, npl], fwd_slots [T_loc, npr] (R == 2).
+     * row_src, ptask [., 4], psrc, mir_ptr [NC + 1] and mir_rows (R == 2), and for ffn_combine
+     * row_w (f32), u_rows [., topk], u_dest [., 2], uw_ptr, red_dep_ptr, red_dep, wave_tb,
+     * tok_slots [T_loc, npl + (R == 2)], fwd_slots [T_loc, npr] (R == 2).
      * comm_ctas > 0 means sched was built with split queues (first nA tasks = data movement).
      */
     void set_tables(const std::map<std::string, int64_t>& t, int ntasks, int nA, int comm_ctas) {
@@ -271,6 +273,8 @@ struct MoeCtx {
         tables.psrc = reinterpret_cast<const int*>(opt("psrc"));
         if (rows > 0 && (!tables.rb_expert || !tables.rb_dep || !tables.row_src))
             throw std::invalid_argument("set_tables: need rb_expert, rb_dep, row_src");
+        tables.mir_ptr = reinterpret_cast<const int*>(f.R == 2 ? need("mir_ptr") : 0);
+        tables.mir_rows = reinterpret_cast<const int*>(opt("mir_rows"));   // empty: nothing to send
         if (ffn) {
             // These are empty when this GPU gets no expert rows (tiny T); the kernel reads them only for rows > 0.
             tables.row_w = reinterpret_cast<const float*>(opt("row_w"));

@@ -69,6 +69,54 @@ def stress(ctx, sets, launch, out, iters, jitter_us, rank):
             "first_bad_iter": first_bad, "worst_rel_err": worst, "worst_tile_err": worst_tile}
 
 
+def burst(ctx, sets, launch, outs, rounds, jitter_us, rank):
+    """Rounds of len(outs) back-to-back launches with no barrier in between, each into its own
+    output, then verify all of them (not for an RDMA rail, which needs the barrier).
+
+    sets: [(inputs, reference)]; launch(inputs, out) runs one kernel into `out`. A random host
+    delay before every launch on every rank lets the ranks run ahead of each other.
+    """
+    rng = random.Random(2000 + rank)
+    n_bad, first_bad, worst, worst_tile = 0, None, 0.0, 0.0
+    for r in range(rounds):
+        for o in outs:
+            o.fill_(float("nan"))
+        torch.cuda.synchronize()
+        dist.barrier()
+        for k, o in enumerate(outs):
+            ctx.prepare()
+            ctx.commit()
+            time.sleep(rng.random() * jitter_us * 1e-6)
+            launch(sets[(r + k) % len(sets)][0], o)
+        torch.cuda.synchronize()
+        for k, o in enumerate(outs):
+            rel, tile = errors(o, sets[(r + k) % len(sets)][1])
+            if bad(rel, tile):
+                n_bad += 1
+                first_bad = r * len(outs) + k if first_bad is None else first_bad
+            worst, worst_tile = max(worst, rel), max(worst_tile, tile)
+    return {"iters": rounds * len(outs), "burst": len(outs), "sets": len(sets),
+            "jitter_us": jitter_us, "bad_iters": n_bad, "first_bad_iter": first_bad,
+            "worst_rel_err": worst, "worst_tile_err": worst_tile}
+
+
+def time_loop(ctx, launch, stream, iters, barrier):
+    """Mean ms per call over `iters` back-to-back calls, one synchronize at the end."""
+    torch.cuda.synchronize()
+    dist.barrier()
+    st, en = torch.cuda.Event(True), torch.cuda.Event(True)
+    st.record(stream)
+    for _ in range(iters):
+        ctx.prepare()
+        if barrier:
+            dist.barrier()
+        ctx.commit()
+        launch()
+    en.record(stream)
+    en.synchronize()
+    return st.elapsed_time(en) / iters
+
+
 def merge_stress(per_rank):
     """Combine the per-rank stress() dicts into one."""
     rows = [s for s in per_rank if s is not None]
@@ -86,6 +134,11 @@ def add_stress_args(p):
     p.add_argument("--stress", type=int, default=0, help="verify N further iterations")
     p.add_argument("--sets", type=int, default=2, help="input sets alternated by --stress")
     p.add_argument("--jitter-us", type=float, default=2000.0, help="random start delay in --stress")
+    p.add_argument("--burst", type=int, default=0,
+                   help="verify 10 rounds of N launches with no barrier in between")
+    p.add_argument("--loop", action="store_true",
+                   help="also time back-to-back calls, as the torch+NCCL baseline is timed: "
+                        "loop_ms (barrier before each call) and loop_nobarrier_ms")
 
 
 def add_vnode_args(p):

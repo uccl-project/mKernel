@@ -33,12 +33,15 @@ global token id tg = G*T_loc + t, E = experts per GPU):
   server                GPU s of node n pushes the chunks whose source GPU is its
                         own (own tokens) or its rail peer's (mirror tokens) to the
                         expert GPU of its node that needs them.
+  mirror                R = 2: tokens with a pair on the other node (mir_rows) are
+                        copied into the rail peer's mirror buffer. With a direct
+                        rail only these cross; RDMA sends the whole token block.
   combine slot          on the owner, local pairs (expert GPU on the owner's node)
                         get slot t*npl + a; remote pairs are staged on the GPU of
                         the expert's node that shares the owner's rail at
-                        t*npr + b, summed per token there ("sums" slot
-                        T_loc*npr + t) and rail-sent into the owner's slot
-                        T_loc*npl + t.
+                        t*npr + b, summed per token there and written over the
+                        rail into the owner's slot T_loc*npl + t (direct rail:
+                        only for tokens that have remote pairs).
 
 Run `python3 bench/sm120/moe_tables.py` for a CPU self-test that executes every
 kernel task on the CPU, in the order that the persistent CTAs of the kernel would
@@ -288,10 +291,17 @@ class MoeLayout:
         t["ptask"] = i32(np.array(ptask, dtype=np.int64).reshape(-1, 4))
         t["ptask_wave"] = np.array(pwave, dtype=np.int64)
         t["psrc"] = i32(np.concatenate(psrc)) if psrc else np.zeros(0, dtype=np.int32)
-        # owner side: slots of my tokens' local pairs
-        ts = np.full((T_loc, self.npl), -1, dtype=np.int64)
+        # my tokens that have a pair on the other node: mirrored there, and (ffn) the rail peer
+        # of the other node returns one sum for each of them
+        away = np.unique(self.ptl[(self.pog == G) & self.prem])
+        t["mir_rows"] = i32(away)
+        t["mir_ptr"] = i32(np.searchsorted(away, np.arange(self.NTB + 1) * CH))
+        # owner side: slots of my tokens' local pairs, then (R == 2) of the rail peer's sum
+        ts = np.full((T_loc, self.npl + (1 if R == 2 else 0)), -1, dtype=np.int64)
         m = (self.pog == G) & ~self.prem
         ts[self.ptl[m], self.prank[m]] = self.pslot[m]
+        if R == 2:
+            ts[away, self.npl] = T_loc * self.npl + away
         t["tok_slots"] = i32(ts)
         # forwarder side: staging slots of my rail peer's tokens (pairs computed on my node)
         fs = np.full((T_loc, self.npr), -1, dtype=np.int64)
@@ -315,7 +325,9 @@ class MoeLayout:
                     dispatch_gb_per_gpu_old=cross_c * rb / W / 1e9,
                     dispatch_gb_per_gpu_new=cross_p * rb / W / 1e9,
                     pairs_per_token=len(self.ptg) / (W * self.T_loc), npl=self.npl, npr=self.npr,
-                    cap_chunks=self.cap_chunks, cap_rows=self.cap_rows, Q=self.Q)
+                    cap_chunks=self.cap_chunks, cap_rows=self.cap_rows, Q=self.Q,
+                    # direct rail: tokens per GPU that cross it (dispatch; ffn also gets one sum back each)
+                    rail_tokens_per_gpu=len(np.unique(self.ptg[self.prem])) / W)
 
     # -------------------------------------------------------------------------
     def schedule(self, tab, G, ffn, NJ1, NJ2, split):
@@ -389,8 +401,9 @@ class Sim:
     stand-ins: gemm1 gathers the A rows (zero for padding), gemm2 computes y = a * (1 + G) and
     scales row r by its routing weight. Flags are modelled exactly like the kernel's."""
 
-    def __init__(self, lay, ffn, H, NJ1, NJ2, seed=0):
+    def __init__(self, lay, ffn, H, NJ1, NJ2, seed=0, direct=True):
         self.lay, self.ffn, self.H, self.NJ1, self.NJ2 = lay, ffn, H, NJ1, NJ2
+        self.direct = direct   # R == 2: direct rail (True) or RDMA data movement
         assert H % NJ2 == 0
         self.cw = H // NJ2
         W, T_loc, topk = lay.W, lay.T_loc, lay.topk
@@ -400,12 +413,14 @@ class Sim:
         self.tabs = [lay.for_gpu(G) for G in range(W)]
         cap_rows = lay.cap_rows
         z = lambda *s: np.zeros(s, dtype=np.float32)  # noqa: E731
-        self.mirror = z(W, T_loc, H)
+        nan = lambda *s: np.full(s, np.nan, dtype=np.float32)  # noqa: E731
+        # buffers the rail writes partially start as NaN: reading a slot nobody wrote fails check()
+        self.mirror = nan(W, T_loc, H)
         self.ubuf = z(W, lay.cap_chunks * CH, H)
         self.X = z(W, cap_rows, H)
         self.ybuf = z(W, cap_rows, H)
-        self.comb = z(W, lay.cap_comb, H)
-        self.xs = z(W, lay.cap_xs, H)
+        self.comb = nan(W, lay.cap_comb, H)
+        self.xs = nan(W, lay.cap_xs, H)
         self.out = np.full((W, T_loc, H), np.nan, dtype=np.float32)
         self.dwrites = np.zeros((W, lay.cap_chunks * CH), dtype=np.int64)
         self.cwrites = np.zeros((W, lay.cap_comb, NJ2), dtype=np.int64)
@@ -459,8 +474,12 @@ class Sim:
         peer = (1 - n) * L + g
         cs = slice(b * cw, (b + 1) * cw)
         if typ == T_MIRROR:
-            r0, r1 = a * CH, min(T_loc, (a + 1) * CH)
-            self.mirror[peer, r0:r1] = self.tokens[G, r0:r1]
+            if self.direct:
+                rows = tab["mir_rows"][tab["mir_ptr"][a]:tab["mir_ptr"][a + 1]]
+                assert (rows // CH == a).all()
+            else:
+                rows = np.arange(a * CH, min(T_loc, (a + 1) * CH))
+            self.mirror[peer, rows] = self.tokens[G, rows]
         elif typ == T_PUSH:
             pl, ck, z, ptr = (int(x) for x in tab["ptask"][a])
             which, nv = z >> 16, z & 0xffff
@@ -502,8 +521,12 @@ class Sim:
             for k in range(fs.shape[1]):
                 m = fs[:, k] >= 0
                 acc[m] += self.xs[G][fs[m, k]][:, cs]
-            self.xs[G, lay.T_loc * lay.npr + t0:lay.T_loc * lay.npr + t1, cs] = acc
-            self.comb[peer, T_loc * lay.npl + t0:T_loc * lay.npl + t1, cs] = acc
+            if self.direct:
+                has = np.flatnonzero(fs[:, 0] >= 0)
+                self.comb[peer, T_loc * lay.npl + t0 + has, cs] = acc[has]
+            else:
+                self.xs[G, T_loc * lay.npr + t0:T_loc * lay.npr + t1, cs] = acc
+                self.comb[peer, T_loc * lay.npl + t0:T_loc * lay.npl + t1, cs] = acc
         else:  # T_OWN
             tb, j = a, b
             t0, t1 = tb * CH, min(T_loc, (tb + 1) * CH)
@@ -512,8 +535,6 @@ class Sim:
             for k in range(ts.shape[1]):
                 m = ts[:, k] >= 0
                 acc[m] += self.comb[G][ts[m, k]][:, cs]
-            if R == 2:
-                acc += self.comb[G, T_loc * lay.npl + t0:T_loc * lay.npl + t1, cs]
             self.out[G, t0:t1, cs] = acc
 
     # ------------------------------------------------------------------
@@ -606,10 +627,11 @@ def replay(L, R, T_loc, E, topk, mode, waves=1, ffn=True, H=8, NJ1=2, NJ2=2, gri
     W = L * R
     ex = build_routing(W * T_loc, W * E, topk, mode, seed)
     lay = MoeLayout(ex, W, L, R, T_loc, E, waves)
-    for k in range(interleavings):
-        sim = Sim(lay, ffn, H, NJ1, NJ2, seed)
-        sim.execute(grid, cc, cc > 0, seed=seed + k)
-        sim.check()
+    for direct in ((True, False) if R == 2 else (True,)):
+        for k in range(interleavings):
+            sim = Sim(lay, ffn, H, NJ1, NJ2, seed, direct)
+            sim.execute(grid, cc, cc > 0, seed=seed + k)
+            sim.check()
     return lay
 
 

@@ -23,15 +23,16 @@
  *   reduce task sums the rows of every pair in fp32 and sends the bf16 sum to the owner.
  *
  * Data movement (no multicast, no peer atomics, no P2P reads of payload):
- *   - R=2: every GPU mirrors its whole token block over its rail into the same-index GPU of the
- *     other node (one transfer per 128-token chunk), so every token is resident on both nodes and
- *     a pair moves over PCIe exactly once and over the network never (only the combine sums
- *     cross the rail, one H-vector per token).
+ *   - R=2: every GPU mirrors tokens over its rail into the same-index GPU of the other node (one
+ *     task per 128-token chunk), so every token a node needs is resident on it and a pair moves
+ *     over PCIe exactly once and over the network never. With a direct rail only the tokens that
+ *     have a pair on the other node cross, once each; with RDMA the whole token block is sent.
  *   - GPU s of node n serves the chunks of ubuf whose source is its own tokens or its mirror and
  *     pushes them into the expert GPU's ubuf (P2P store), then releases one flag per chunk.
  *   - Combine: pairs whose expert GPU is on the owner's node go straight into the owner's slot
  *     (comb); pairs of the other node are staged on the local GPU that shares the owner's rail
- *     (xs), summed per token there, and the sum is shipped over the rail into the owner's slot.
+ *     (xs), summed per token there, and the sum is written over the rail into the owner's slot
+ *     (direct rail: only for tokens that have such pairs; RDMA: for the wave's whole token range).
  *     The owner adds its slots in fp32. No atomics anywhere.
  *   - Waves: the owner's 128-token blocks are cut into Q waves. Expert rows, ubuf chunks and the
  *     combine traffic are ordered wave by wave so that dispatch, GEMMs, reduce and combine of
@@ -62,7 +63,7 @@ constexpr int MOE_CH = 128;   // slots per ubuf chunk (= tokens per mirror chunk
 
 // task types of the schedule (keep in sync with T_* in bench/sm120/moe_tables.py)
 enum MoeTask : int {
-    MT_MIRROR = 0,   // a = token chunk: copy my tokens into the arena, send them over the rail
+    MT_MIRROR = 0,   // a = token chunk: send my tokens of the chunk over the rail
     MT_PUSH = 1,     // a = push task: copy <= 128 unique tokens into an expert GPU's ubuf chunk
     MT_G1 = 2,       // a = row block, b = column tile: gather A rows, GEMM1 (+SwiGLU)
     MT_G2 = 3,       // a = row block, b = column tile: GEMM2, weighted rows -> ybuf
@@ -106,8 +107,11 @@ struct MoeParams {
     const int* wave_tb;       // ffn [Q + 1] first token block of every wave
     const int4* ptask;        // [npush] (dest local GPU, dest chunk, nvalid | mirror << 16, ptr)
     const int* psrc;          // [.] source token (local row) of every pushed slot
-    const int* tok_slots;     // ffn [T_loc, npl]: my comb slot of local pair a of token t, else -1
+    const int* tok_slots;     // ffn [T_loc, npl + (R == 2)]: my comb slots of token t: local pair a at
+                              // column a, and (R == 2) the rail sum at column npl; -1 = none
     const int* fwd_slots;     // ffn, R=2 [T_loc, npr]: my xs slot of pair b of my rail peer's token t
+    const int* mir_ptr;       // R=2 [NC + 1]: range of mir_rows of every token chunk
+    const int* mir_rows;      // R=2: my tokens that have a pair on the other node (increasing)
 
     // arena offsets (identical on every GPU)
     uint64_t dflag_off, aflag_off, dnflag_off, cflag_off, xflag_off, zero_off, ubuf_off, tok_off,
@@ -135,9 +139,27 @@ __device__ __forceinline__ float silu_f(float x) { return x / (1.f + __expf(-x))
 // Tasks. Every function is CTA-collective (all threads call it with the same arguments).
 // ---------------------------------------------------------------------------
 
-/** MT_MIRROR: copy token chunk c into my arena and send it to the rail peer (arrival[c]). */
+/**
+ * MT_MIRROR: send my tokens of chunk c to the rail peer, then set its arrival[c]. Direct rail:
+ * only the tokens it needs, written straight into its mirror buffer. RDMA: the whole chunk,
+ * staged in my arena for the NIC.
+ */
 __device__ __forceinline__ void moe_task_mirror(const MoeParams& p, uint8_t* mine, int c) {
     const int row_bytes = p.H * 2;
+    if (p.net.peer_arena != nullptr) {
+        const uint8_t* tok = reinterpret_cast<const uint8_t*>(p.tokens);
+        uint8_t* mir = p.net.peer_arena + p.mir_off;
+        const int end = p.mir_ptr[c + 1];
+        for (int i = p.mir_ptr[c] + (threadIdx.x >> 5); i < end; i += WARPS) {
+            const size_t off = (size_t)p.mir_rows[i] * row_bytes;
+            warp_copy_row(mir + off, tok + off, row_bytes, false);
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) st_release_sys(p.net.peer_arrival + c, p.epoch);
+        __syncthreads();
+        return;
+    }
     const int r0 = c * BM;
     const int nr = min(BM, p.T_loc - r0);
     const uint8_t* src = reinterpret_cast<const uint8_t*>(p.tokens) + (size_t)r0 * row_bytes;
@@ -303,7 +325,9 @@ __device__ __forceinline__ void moe_task_red(const MoeParams& p, uint8_t* mine, 
 
 /**
  * MT_FWD (R == 2): wave q, column tile j. Sum the staged remote pairs of my rail peer's tokens
- * per token, then ship the sums of the wave's token range over the rail (arrival NC + q*NJ2 + j).
+ * per token and hand the sums to the owner (arrival NC + q*NJ2 + j). Direct rail: each sum goes
+ * straight into the owner's slot, only for tokens that have remote pairs (the owner reads no
+ * other slot). RDMA: the wave's whole token range is staged and sent.
  */
 __device__ __forceinline__ void moe_task_fwd(const MoeParams& p, uint8_t* mine, int q, int j) {
     const int NJ2 = p.H / BN, L = p.iv.L;
@@ -312,22 +336,30 @@ __device__ __forceinline__ void moe_task_fwd(const MoeParams& p, uint8_t* mine, 
     __syncthreads();
     const int t0 = p.wave_tb[q] * MOE_CH, t1 = min(p.T_loc, p.wave_tb[q + 1] * MOE_CH);
     const uint8_t* staged = mine + p.xs_off + (size_t)j * p.cap_xs * (BN * 2);
-    uint8_t* sums = mine + p.xs_off + ((size_t)j * p.cap_xs + (size_t)p.T_loc * p.npr) * (BN * 2);
+    // token 0's sum: staged in my xs (RDMA) / the owner's comb slot
+    const uint64_t loc = p.xs_off + ((uint64_t)j * p.cap_xs + (uint64_t)p.T_loc * p.npr) * (BN * 2);
+    const uint64_t rem = p.comb_off + ((uint64_t)j * p.cap_comb + (uint64_t)p.T_loc * p.npl) * (BN * 2);
+    const bool direct = p.net.peer_arena != nullptr;
+    uint8_t* sums = direct ? p.net.peer_arena + rem : mine + loc;
     for (int it = threadIdx.x; it < (t1 - t0) * 16; it += THREADS) {
         const int t = t0 + (it >> 4), ch = it & 15;
+        const int* fs = p.fwd_slots + (size_t)t * p.npr;
+        if (direct && fs[0] < 0) continue;   // no remote pair
         float a8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        for (int k = 0; k < p.npr; ++k) {
-            const int s = p.fwd_slots[(size_t)t * p.npr + k];
-            if (s >= 0) acc8_add(a8, ld_cg16(staged + (size_t)s * (BN * 2) + ch * 16));
-        }
+        for (int k = 0; k < p.npr; ++k)
+            if (fs[k] >= 0) acc8_add(a8, ld_cg16(staged + (size_t)fs[k] * (BN * 2) + ch * 16));
         *reinterpret_cast<int4*>(sums + (size_t)t * (BN * 2) + ch * 16) = acc8_pack(a8);
     }
     __threadfence_system();
     __syncthreads();
-    const uint64_t loc = p.xs_off + ((uint64_t)j * p.cap_xs + (uint64_t)p.T_loc * p.npr + t0) * (BN * 2);
-    const uint64_t rem = p.comb_off + ((uint64_t)j * p.cap_comb + (uint64_t)p.T_loc * p.npl + t0) * (BN * 2);
-    rail_send(p.net, (uint32_t)(p.NC + q * NJ2 + j), mine, loc, rem,
-              (uint32_t)((size_t)(t1 - t0) * (BN * 2)), p.epoch);
+    const uint32_t flag = (uint32_t)(p.NC + q * NJ2 + j);
+    if (direct) {
+        if (threadIdx.x == 0) st_release_sys(p.net.peer_arrival + flag, p.epoch);
+        __syncthreads();
+    } else {
+        rail_send(p.net, flag, mine, loc + (uint64_t)t0 * (BN * 2), rem + (uint64_t)t0 * (BN * 2),
+                  (uint32_t)((size_t)(t1 - t0) * (BN * 2)), p.epoch);
+    }
 }
 
 /** MT_OWN: token block tb, column tile j: y_out = sum of my comb slots (+ the rail peer's sum). */
@@ -341,6 +373,7 @@ __device__ __forceinline__ void moe_task_own(const MoeParams& p, uint8_t* mine, 
         wait_sys(p.net.arrival + p.NC + wq * NJ2 + j, p.epoch);
     __syncthreads();
     const uint8_t* comb = mine + p.comb_off + (size_t)j * p.cap_comb * (BN * 2);
+    const int ns = p.npl + (p.iv.R == 2);   // slots per token: local pairs, then the rail sum
 #pragma unroll 1
     for (int it = 0; it < TILE_CHUNKS16 / THREADS; ++it) {
         const int idx = threadIdx.x + it * THREADS;
@@ -348,12 +381,10 @@ __device__ __forceinline__ void moe_task_own(const MoeParams& p, uint8_t* mine, 
         const int t = tb * BM + r;
         if (t >= p.T_loc) continue;
         float a8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        for (int k = 0; k < p.npl; ++k) {
-            const int s = p.tok_slots[(size_t)t * p.npl + k];
+        for (int k = 0; k < ns; ++k) {
+            const int s = p.tok_slots[(size_t)t * ns + k];
             if (s >= 0) acc8_add(a8, ld_cg16(comb + (size_t)s * (BN * 2) + ch * 16));
         }
-        if (p.iv.R == 2)   // the rail peer's sum of the pairs computed on its node
-            acc8_add(a8, ld_cg16(comb + ((size_t)p.T_loc * p.npl + t) * (BN * 2) + ch * 16));
         *reinterpret_cast<int4*>(p.out + (size_t)t * H + j * BN + ch * 8) = acc8_pack(a8);
     }
 }

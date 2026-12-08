@@ -34,6 +34,16 @@ release/acquire. A device-side wait traps after `WAIT_TIMEOUT_S` seconds
 The two MoE operators send each token **once per destination GPU**, however many
 of its top-k experts live there, and return one partial sum per (token, GPU).
 Rows of each expert are padded to a multiple of 128.
+With `--vnode`, only the tokens that have an expert on the other socket cross
+it, and only their sums come back. That is about half the tokens with the
+runner's uniform routing (one destination GPU per token) and nearly all of them
+with multinomial top-8.
+
+On one host no barrier is needed between calls: every kernel first waits until
+all GPUs it writes to have started the same call. Every rank must make the same
+sequence of launches, all launches of a context must go to one stream, and
+whatever reads a result that lives in the context's arena (GEMM+AR) has to be
+queued before the next launch.
 
 ## Layout
 
@@ -86,11 +96,19 @@ optimistic lower bound), `loop`, `bmm` or `grouped` (one matrix per expert).
 exceeds 2e-2, if the worst 128x128 tile exceeds 5e-2, or on NaN/Inf.
 `--stress N` runs N more iterations, alternating two input sets, poisoning
 outputs with NaN and delaying ranks randomly, and checks every one of them.
+`--burst N` makes N launches with no barrier in between and then checks all N
+outputs, 10 times over. `--loop` also times back-to-back calls, with and without
+a barrier.
 
 ## Verification
 
 One host, 8 x RTX 6000D (compute capability 12.0, PCIe only, two CPU sockets),
 driver 615.78.08, CUDA 13.4, PyTorch 2.14.1, NCCL 2.30.7, BF16.
+
+These runs, and all timings further down, used the first version of these
+kernels. Sending only the needed rows across sockets and launching without a
+barrier came later: that code compiles for `sm_120a` and passes the CPU models,
+but **has not been run on GPUs**.
 
 - All six operators pass `--check` and 50 `--stress` iterations on 8 GPUs with
   `--vnode 4`. The MoE operators were checked with uniform and multinomial
@@ -111,9 +129,9 @@ Whole-model prefill forward with real weights and random tokens; only the listed
 operator is swapped. Time is the slowest GPU, 5 alternating pairs, and every
 pair agreed on which side was faster. The output is checked against an fp32
 reference; on 6 more inputs, with random device-side delays before each launch,
-it is compared with the torch + NCCL output. The one-element NCCL barrier the
-kernels need before each call is included in their time. The harness is not part
-of this change.
+it is compared with the torch + NCCL output. The timed version needed a
+one-element NCCL barrier before each call, which is included in the kernels'
+time. The harness is not part of this change.
 
 | Model | Operator swapped in | Tokens | 4 GPUs, one socket: kernels / baseline (ms) | Speed-up | 8 GPUs, `--vnode 4`: kernels / baseline (ms) | Speed-up |
 |---|---|---|---|---|---|---|

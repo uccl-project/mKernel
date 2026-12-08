@@ -24,8 +24,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent.parent / "build"))
 import mkernel_sm120 as mk  # noqa: E402
-from check_util import (add_stress_args, add_vnode_args, bad, errors,  # noqa: E402
-                        merge_stress, node_peer_ip, stress, topology)
+from check_util import (add_stress_args, add_vnode_args, bad, burst, errors,  # noqa: E402
+                        merge_stress, node_peer_ip, stress, time_loop, topology)
 
 DEFAULT_SHAPES = {
     "gemm_rs": [2048, 4096, 8192, 16384],
@@ -185,40 +185,64 @@ def main():
             step()
         times = [step() for _ in range(args.iters)]
         ms = sum(times) / len(times)
+
+        def launch(ab, o):  # o = None: GEMM+AR, whose result lives in the arena
+            ctx.launch(ab[0].data_ptr(), ab[1].data_ptr(), o.data_ptr() if o is not None else 0,
+                       stream.cuda_stream)
+
+        loop_ms = loop_nb = None
+        if args.loop:  # back to back, as the torch+NCCL baseline is timed
+            run1 = lambda: launch((A, B), out)  # noqa: E731
+            loop_ms = time_loop(ctx, run1, stream, args.iters, True)
+            if ctx.info()["rail"] != "rdma":
+                loop_nb = time_loop(ctx, run1, stream, args.iters, False)
         if ref is not None:  # the last timed iteration as well as the first
             e2, t2 = errors(res, ref)
             err, tile = max(err, e2), max(tile, t2)
         rank_bad = ref is not None and bad(err, tile)
 
-        st_res = None
-        if args.stress:
+        st_res = burst_res = None
+        if args.stress or args.burst:
             sets = [((A, B), ref)]
             for k in range(1, args.sets):
                 sets.append((make_inputs(args.op, M_, N, K, rank, W, 1000 * k),
                              reference(args.op, M_, N, K, rank, W, 1000 * k)))
+            if args.stress:
+                st_res = stress(ctx, sets, lambda ab: launch(ab, out), res, args.stress,
+                                args.jitter_us, rank)
+                rank_bad |= st_res["bad_iters"] > 0
+            if args.burst:
+                def into(ab, o):
+                    if out is None:  # copy the arena result before the next launch overwrites it
+                        launch(ab, None)
+                        o.copy_(res)
+                    else:
+                        launch(ab, o)
 
-            def run(ab):
-                ctx.launch(ab[0].data_ptr(), ab[1].data_ptr(),
-                           out.data_ptr() if out is not None else 0, stream.cuda_stream)
-
-            st_res = stress(ctx, sets, run, res, args.stress, args.jitter_us, rank)
-            rank_bad |= st_res["bad_iters"] > 0
+                outs = [torch.empty_like(res) for _ in range(args.burst)]
+                burst_res = burst(ctx, sets, into, outs, 10, args.jitter_us, rank)
+                rank_bad |= burst_res["bad_iters"] > 0
+                del outs
         if rank_bad:
             print(f"[rank {rank}] FAILED M={M} rel_err={err:.3e} tile_err={tile:.3e} "
                   f"stress={st_res}", flush=True)
 
         all_ms = [None] * W
-        dist.all_gather_object(all_ms, (ms, err, tile, rank_bad, st_res))
+        dist.all_gather_object(all_ms, (ms, err, tile, rank_bad, st_res, loop_ms, loop_nb, burst_res))
         any_failed |= any(x[3] for x in all_ms)
         if rank == 0:
             errs = [x[1] for x in all_ms if x[1] is not None]
             tiles = [x[2] for x in all_ms if x[2] is not None]
             row = {"op": args.op, "M": M, "N": N, "K": K, "world": W, "nodes": R,
-                   "ms": max(x[0] for x in all_ms), "iters": args.iters, "warmup": args.warmup,
+                   "ms": max(x[0] for x in all_ms),
+                   "loop_ms": max(x[5] for x in all_ms) if args.loop else None,
+                   "loop_nobarrier_ms": max(x[6] for x in all_ms) if loop_nb is not None else None,
+                   "iters": args.iters, "warmup": args.warmup,
                    "max_rel_err": max(errs) if errs else None,
                    "max_tile_err": max(tiles) if tiles else None,
                    "verified": bool(errs), "pass": (not any(x[3] for x in all_ms)) if errs else None,
-                   "stress": merge_stress([x[4] for x in all_ms]), "info": ctx.info()}
+                   "stress": merge_stress([x[4] for x in all_ms]),
+                   "burst": merge_stress([x[7] for x in all_ms]), "info": ctx.info()}
             results.append(row)
             print(json.dumps(row), flush=True)
         # Unmap peers everywhere before anyone frees an arena.

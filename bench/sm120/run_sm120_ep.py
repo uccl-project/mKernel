@@ -33,8 +33,8 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent.parent / "build"))
 import mkernel_sm120 as mk  # noqa: E402
 from moe_tables import MoeLayout, build_routing, routing_weights  # noqa: E402
-from check_util import (add_stress_args, add_vnode_args, bad, errors,  # noqa: E402
-                        merge_stress, node_peer_ip, stress, topology)
+from check_util import (add_stress_args, add_vnode_args, bad, burst, errors,  # noqa: E402
+                        merge_stress, node_peer_ip, stress, time_loop, topology)
 
 DEFAULT_SHAPES = {
     "dispatch_gemm": [8192, 16384, 32768, 65536, 131072],
@@ -62,9 +62,6 @@ def parse():
                    help="dedicate this many CTAs to the data-movement tasks (0 = one shared queue)")
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--iters", type=int, default=10)
-    p.add_argument("--loop", action="store_true",
-                   help="MoE: also time back-to-back calls (prepare/barrier/commit included), the "
-                        "convention of the torch+NCCL baselines; reported as loop_ms")
     p.add_argument("--num-qps", type=int, default=int(os.environ.get("MKERNEL_SM120_QPS", "4")))
     p.add_argument("--port", type=int, default=int(os.environ.get("MKERNEL_SM120_PORT", "29700")))
     p.add_argument("--save", default=str(HERE.parent / "results"))
@@ -145,6 +142,8 @@ def run_moe(args, rank, W, topo, peer_ip, shapes):
         sched, nA = lay.schedule(tab, rank, ffn, I // 128, H // 128, split=args.comm_ctas > 0)
         wts = routing_weights(T_glob, args.topk).reshape(-1)
         names = ["rb_expert", "rb_dep", "row_src", "ptask", "psrc"]
+        if R == 2:
+            names += ["mir_ptr", "mir_rows"]
         if ffn:
             names += ["u_rows", "u_dest", "uw_ptr", "red_dep_ptr", "red_dep", "wave_tb", "tok_slots"]
             if R == 2:
@@ -191,63 +190,60 @@ def run_moe(args, rank, W, topo, peer_ip, shapes):
             step()
         times = [step() for _ in range(args.iters)]
         ms = sum(times) / len(times)
-        loop_ms = None
+        def launch(x, o):
+            ctx.launch(x[0].data_ptr(), x[1].data_ptr(), x[2].data_ptr() if x[2] is not None else 0,
+                       o.data_ptr() if o.numel() else 0, stream.cuda_stream)
+
+        loop_ms = loop_nb = None
         if args.loop:
-            torch.cuda.synchronize()
-            dist.barrier()
-            lst, lend = torch.cuda.Event(True), torch.cuda.Event(True)
-            lst.record(stream)
-            for _ in range(args.iters):
-                ctx.prepare()
-                dist.barrier()
-                ctx.commit()
-                ctx.launch(tok.data_ptr(), W1.data_ptr(), W2.data_ptr() if W2 is not None else 0,
-                           out.data_ptr() if out.numel() else 0, stream.cuda_stream)
-            lend.record(stream)
-            lend.synchronize()
-            loop_t = torch.tensor([lst.elapsed_time(lend) / args.iters], dtype=torch.float64,
-                                  device="cuda")
-            dist.all_reduce(loop_t, op=dist.ReduceOp.MAX)
-            loop_ms = float(loop_t)
+            run1 = lambda: launch((tok, W1, W2), out)  # noqa: E731
+            loop_ms = time_loop(ctx, run1, stream, args.iters, True)
+            if ctx.info()["rail"] != "rdma":
+                loop_nb = time_loop(ctx, run1, stream, args.iters, False)
         if ref is not None:  # the last timed iteration as well as the first
             e2, t2 = errors(out, ref)
             err, tile = max(err, e2), max(tile, t2)
         rank_bad = ref is not None and bad(err, tile)
 
-        st_res = None
-        if args.stress:
+        st_res = burst_res = None
+        if args.stress or args.burst:
             sets = [((tok, W1, W2), ref)]
             for k in range(1, args.sets):
                 sets.append((moe_inputs(args.op, rank, T_loc, E, H, I, 1000 * k),
                              moe_reference(args.op, lay, tab, rank, W, T_loc, E, H, I, wts,
                                            1000 * k)))
-
-            def run(x):
-                ctx.launch(x[0].data_ptr(), x[1].data_ptr(),
-                           x[2].data_ptr() if x[2] is not None else 0,
-                           out.data_ptr() if out.numel() else 0, stream.cuda_stream)
-
-            st_res = stress(ctx, sets, run, out, args.stress, args.jitter_us, rank)
-            rank_bad |= st_res["bad_iters"] > 0
+            if args.stress:
+                st_res = stress(ctx, sets, lambda x: launch(x, out), out, args.stress,
+                                args.jitter_us, rank)
+                rank_bad |= st_res["bad_iters"] > 0
+            if args.burst:
+                outs = [torch.empty_like(out) for _ in range(args.burst)]
+                burst_res = burst(ctx, sets, launch, outs, 10, args.jitter_us, rank)
+                rank_bad |= burst_res["bad_iters"] > 0
+                del outs
             del sets
         if rank_bad:
             print(f"[rank {rank}] FAILED T={T_glob} rel_err={err:.3e} tile_err={tile:.3e} "
                   f"stress={st_res}", flush=True)
 
         allr = [None] * W
-        dist.all_gather_object(allr, (ms, err, tile, rank_bad, st_res, tab["rows"]))
+        dist.all_gather_object(allr, (ms, err, tile, rank_bad, st_res, tab["rows"], loop_ms,
+                                      loop_nb, burst_res))
         any_failed |= any(x[3] for x in allr)
         if rank == 0:
             errs = [x[1] for x in allr if x[1] is not None]
             tiles = [x[2] for x in allr if x[2] is not None]
             row = {"op": args.op, "tokens": T_glob, "H": H, "I": I, "experts": args.experts,
                    "topk": args.topk, "routing": args.routing, "world": W, "nodes": R,
-                   "ms": max(x[0] for x in allr), "loop_ms": loop_ms,
+                   "ms": max(x[0] for x in allr),
+                   "loop_ms": max(x[6] for x in allr) if args.loop else None,
+                   "loop_nobarrier_ms": max(x[7] for x in allr) if loop_nb is not None else None,
                    "iters": args.iters, "warmup": args.warmup,
                    "max_rel_err": max(errs) if errs else None,
                    "max_tile_err": max(tiles) if tiles else None,
                    "verified": bool(errs), "pass": (not any(x[3] for x in allr)) if errs else None,
                    "stress": merge_stress([x[4] for x in allr]),
+                   "burst": merge_stress([x[8] for x in allr]),
                    "max_rows": max(x[5] for x in allr), "waves": lay.Q,
                    "comm_ctas": args.comm_ctas, "dedup": lay.stats(H), "info": ctx.info()}
             results.append(row)
@@ -313,42 +309,58 @@ def run_attn(args, rank, W, topo, peer_ip, shapes):
             step()
         times = [step() for _ in range(args.iters)]
         ms = sum(times) / len(times)
+
+        def launch(x, out):
+            ctx.launch(x[0].data_ptr(), x[1].data_ptr(), x[2].data_ptr(), out.data_ptr(),
+                       stream.cuda_stream)
+
+        loop_ms = loop_nb = None
+        if args.loop:
+            run1 = lambda: launch((q, k, v), o)  # noqa: E731
+            loop_ms = time_loop(ctx, run1, stream, args.iters, True)
+            if ctx.info()["rail"] != "rdma":
+                loop_nb = time_loop(ctx, run1, stream, args.iters, False)
         if ref is not None:  # the last timed iteration as well as the first
             e2, t2 = errors(o, ref)
             err, tile = max(err, e2), max(tile, t2)
         rank_bad = ref is not None and bad(err, tile)
 
-        st_res = None
-        if args.stress:
+        st_res = burst_res = None
+        if args.stress or args.burst:
             sets = [((q, k, v), ref)]
             for j in range(1, args.sets):
                 qkv = attn_inputs(rank, S, 1000 * j)
                 sets.append((qkv, attn_reference(qkv[0], S, W, 1000 * j)))
-
-            def run(x):
-                ctx.launch(x[0].data_ptr(), x[1].data_ptr(), x[2].data_ptr(), o.data_ptr(),
-                           stream.cuda_stream)
-
-            st_res = stress(ctx, sets, run, o, args.stress, args.jitter_us, rank)
-            rank_bad |= st_res["bad_iters"] > 0
+            if args.stress:
+                st_res = stress(ctx, sets, lambda x: launch(x, o), o, args.stress,
+                                args.jitter_us, rank)
+                rank_bad |= st_res["bad_iters"] > 0
+            if args.burst:
+                outs = [torch.empty_like(o) for _ in range(args.burst)]
+                burst_res = burst(ctx, sets, launch, outs, 10, args.jitter_us, rank)
+                rank_bad |= burst_res["bad_iters"] > 0
+                del outs
             del sets
         if rank_bad:
             print(f"[rank {rank}] FAILED S={S} rel_err={err:.3e} tile_err={tile:.3e} "
                   f"stress={st_res}", flush=True)
 
         allr = [None] * W
-        dist.all_gather_object(allr, (ms, err, tile, rank_bad, st_res))
+        dist.all_gather_object(allr, (ms, err, tile, rank_bad, st_res, loop_ms, loop_nb, burst_res))
         any_failed |= any(x[3] for x in allr)
         if rank == 0:
             errs = [x[1] for x in allr if x[1] is not None]
             tiles = [x[2] for x in allr if x[2] is not None]
             row = {"op": "ring_attn", "seq_per_dev": S, "batch": BATCH, "heads": HEADS,
                    "d": D_HEAD, "world": W, "nodes": R, "ms": max(x[0] for x in allr),
+                   "loop_ms": max(x[5] for x in allr) if args.loop else None,
+                   "loop_nobarrier_ms": max(x[6] for x in allr) if loop_nb is not None else None,
                    "iters": args.iters, "warmup": args.warmup,
                    "max_rel_err": max(errs) if errs else None,
                    "max_tile_err": max(tiles) if tiles else None,
                    "verified": bool(errs), "pass": (not any(x[3] for x in allr)) if errs else None,
-                   "stress": merge_stress([x[4] for x in allr]), "info": ctx.info()}
+                   "stress": merge_stress([x[4] for x in allr]),
+                   "burst": merge_stress([x[7] for x in allr]), "info": ctx.info()}
             results.append(row)
             print(json.dumps(row), flush=True)
         torch.cuda.synchronize()
