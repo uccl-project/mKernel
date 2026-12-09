@@ -1,0 +1,70 @@
+# Makefile.sm120 — SM120 (RTX 6000D) build, one host.
+#
+#   make -f Makefile.sm120            -> build/mkernel_sm120<ext>.so
+#   make -f Makefile.sm120 check1     -> correctness (8 GPUs)
+#   make -f Makefile.sm120 stress1    -> every iteration verified, inputs alternate
+#   make -f Makefile.sm120 model      -> CPU schedule / routing-table / fragment checks (no GPU)
+#
+# On a two-socket 8-GPU host set MKERNEL_SM120_VNODE=4 (README.sm120.md).
+#
+# No libtorch link (plain pybind11 + raw pointers) and no libibverbs: needs
+# CUDA with sm_120a (tested: 13.4) and pybind11 (`pip install pybind11`).
+# The sources also hold a two-host RDMA path that has never been compiled or run,
+# so this build leaves the transport out (-DMK120_NO_INTERNODE). R == 2 works
+# inside one host with --vnode, where the rail is a direct GPU peer write.
+CUDA_HOME ?= /usr/local/cuda
+PYTHON    ?= python3
+TORCHRUN  ?= torchrun --nproc-per-node 8
+# Device-side waits trap after this many seconds instead of spinning forever (0 = off).
+WAIT_TIMEOUT_S ?= 60
+NVCC      := $(CUDA_HOME)/bin/nvcc
+ARCH      := -gencode arch=compute_120a,code=sm_120a
+EXT       := $(shell $(PYTHON) -c "import sysconfig; print(sysconfig.get_config_var('EXT_SUFFIX'))")
+PYBIND    := $(shell $(PYTHON) -m pybind11 --includes)
+FLAGS     := -O3 -std=c++17 $(ARCH) -DINTERNODE_BACKEND_IBVERBS -Xcompiler -fPIC \
+             -I$(abspath include) $(PYBIND) -DMK120_WAIT_TIMEOUT_S=$(WAIT_TIMEOUT_S) \
+             -DMK120_NO_INTERNODE
+LIBS      := -L$(CUDA_HOME)/lib64/stubs -L$(CUDA_HOME)/lib64 $(EXTRA_LDFLAGS) -lcuda
+# Rebuild when a build option changes.
+STAMP     := build/.cfg-$(WAIT_TIMEOUT_S)
+OUT       := build/mkernel_sm120$(EXT)
+HDRS      := $(wildcard include/operators/sm120/*.cuh include/comm/internode/*.h include/comm/internode/*.cuh) \
+             src/sm120/ep_ops.inc src/sm120/no_internode.h
+
+all: $(OUT)
+
+$(STAMP):
+	@mkdir -p build && rm -f build/.cfg-* && touch $@
+
+$(OUT): src/sm120/mkernel_sm120.cu $(HDRS) $(STAMP)
+	@mkdir -p build
+	$(NVCC) $(FLAGS) --ptxas-options=-v -shared -o $@ $< $(LIBS)
+
+check1: $(OUT)
+	$(TORCHRUN) bench/sm120/run_sm120.py gemm --shapes 4096
+	$(TORCHRUN) bench/sm120/run_sm120.py gemm_rs --check
+	$(TORCHRUN) bench/sm120/run_sm120.py gemm_ar --check
+	$(TORCHRUN) bench/sm120/run_sm120.py ag_gemm --check
+	$(TORCHRUN) bench/sm120/run_sm120_ep.py dispatch_gemm --check
+	$(TORCHRUN) bench/sm120/run_sm120_ep.py ffn_combine --check
+	$(TORCHRUN) bench/sm120/run_sm120_ep.py ring_attn --check
+
+STRESS ?= 50
+stress1: $(OUT)
+	$(TORCHRUN) bench/sm120/run_sm120.py gemm_rs --check --stress $(STRESS)
+	$(TORCHRUN) bench/sm120/run_sm120.py gemm_ar --check --stress $(STRESS)
+	$(TORCHRUN) bench/sm120/run_sm120.py ag_gemm --check --stress $(STRESS)
+	$(TORCHRUN) bench/sm120/run_sm120_ep.py dispatch_gemm --check --H 1024 --I 512 --stress $(STRESS)
+	$(TORCHRUN) bench/sm120/run_sm120_ep.py ffn_combine --check --stress $(STRESS)
+	$(TORCHRUN) bench/sm120/run_sm120_ep.py ring_attn --check --stress $(STRESS)
+
+model:
+	$(PYTHON) bench/sm120/schedule_model.py
+	$(PYTHON) bench/sm120/moe_tables.py
+	$(PYTHON) bench/sm120/baseline_dedup.py --selftest
+	$(PYTHON) bench/sm120/fragment_model.py
+
+clean:
+	rm -f $(OUT)
+
+.PHONY: all check1 stress1 model clean
